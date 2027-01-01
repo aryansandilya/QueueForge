@@ -27,7 +27,7 @@ adds latency and load.
 
 - Losing Redis entirely loses no jobs; it only delays dispatch until the next
   reconcile pass (default 15 s) or until workers fall back to PostgreSQL polling.
-- Each claim costs a PostgreSQL write transaction, which bounds throughput by
+- Each batch of claims and each completion costs a PostgreSQL write transaction, which bounds throughput by
   PostgreSQL rather than Redis. That is acceptable for the target workloads
   (thousands of jobs per minute, not millions per second). The benchmark in
   `bench/` measures it.

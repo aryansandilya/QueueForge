@@ -1,0 +1,199 @@
+{
+  "runs": [
+    {
+      "kind": "synthetic-benchmark",
+      "config": {
+        "label": "1x4",
+        "workers": 1,
+        "concurrency": 4,
+        "total_slots": 4
+      },
+      "workload": {
+        "jobs": 2000,
+        "work_ms": 20,
+        "fail_ratio": 0.05,
+        "submit_clients": 16,
+        "seed": 7,
+        "max_attempts": 3,
+        "backoff_seconds": 1
+      },
+      "method": "phase 1 submits into a paused queue (API throughput); phase 2 unpauses and drains (worker throughput). Wait times therefore include time spent in the backlog.",
+      "submission": {
+        "seconds": 22.349,
+        "jobs_per_second": 89.49,
+        "errors": 0
+      },
+      "results": {
+        "jobs": 2000,
+        "succeeded": 2000,
+        "failed": 0,
+        "attempts": 2120,
+        "retried_jobs": 120,
+        "retry_rate": 0.06,
+        "failure_rate": 0.0,
+        "drain_seconds": 21.562,
+        "completed_per_second": 92.76,
+        "wait_ms": {
+          "p50": 22078.5,
+          "p95": 22762.65,
+          "p99": 22958.05,
+          "max": 23062.0,
+          "mean": 21107.71
+        },
+        "first_attempt_wait_ms": {
+          "p50": 22107.0,
+          "p95": 22818.05,
+          "p99": 22962.05
+        },
+        "execution_ms": {
+          "p50": 27.0,
+          "p95": 31.0,
+          "p99": 33.0,
+          "max": 60.0
+        }
+      },
+      "environment": {
+        "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+        "processor": "x86_64",
+        "logical_cpus": 2,
+        "physical_cpus": 2,
+        "memory_gb": 7.8,
+        "python": "3.13.18",
+        "postgres": "16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+        "redis": "7.0.15",
+        "note": "API, scheduler, workers, PostgreSQL and Redis all ran on this single machine."
+      },
+      "recorded_at": "2027-01-01T18:16:18.374818+00:00"
+    },
+    {
+      "kind": "synthetic-benchmark",
+      "config": {
+        "label": "1x16",
+        "workers": 1,
+        "concurrency": 16,
+        "total_slots": 16
+      },
+      "workload": {
+        "jobs": 2000,
+        "work_ms": 20,
+        "fail_ratio": 0.05,
+        "submit_clients": 16,
+        "seed": 7,
+        "max_attempts": 3,
+        "backoff_seconds": 1
+      },
+      "method": "phase 1 submits into a paused queue (API throughput); phase 2 unpauses and drains (worker throughput). Wait times therefore include time spent in the backlog.",
+      "submission": {
+        "seconds": 22.488,
+        "jobs_per_second": 88.94,
+        "errors": 0
+      },
+      "results": {
+        "jobs": 2000,
+        "succeeded": 2000,
+        "failed": 0,
+        "attempts": 2120,
+        "retried_jobs": 120,
+        "retry_rate": 0.06,
+        "failure_rate": 0.0,
+        "drain_seconds": 12.449,
+        "completed_per_second": 160.66,
+        "wait_ms": {
+          "p50": 16758.0,
+          "p95": 21741.0,
+          "p99": 22491.43,
+          "max": 22624.0,
+          "mean": 16342.67
+        },
+        "first_attempt_wait_ms": {
+          "p50": 17003.5,
+          "p95": 21873.5,
+          "p99": 22493.0
+        },
+        "execution_ms": {
+          "p50": 37.0,
+          "p95": 44.0,
+          "p99": 54.24,
+          "max": 80.0
+        }
+      },
+      "environment": {
+        "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+        "processor": "x86_64",
+        "logical_cpus": 2,
+        "physical_cpus": 2,
+        "memory_gb": 7.8,
+        "python": "3.13.18",
+        "postgres": "16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+        "redis": "7.0.15",
+        "note": "API, scheduler, workers, PostgreSQL and Redis all ran on this single machine."
+      },
+      "recorded_at": "2027-01-01T18:16:56.432709+00:00"
+    },
+    {
+      "kind": "synthetic-benchmark",
+      "config": {
+        "label": "2x16",
+        "workers": 2,
+        "concurrency": 16,
+        "total_slots": 32
+      },
+      "workload": {
+        "jobs": 2000,
+        "work_ms": 20,
+        "fail_ratio": 0.05,
+        "submit_clients": 16,
+        "seed": 7,
+        "max_attempts": 3,
+        "backoff_seconds": 1
+      },
+      "method": "phase 1 submits into a paused queue (API throughput); phase 2 unpauses and drains (worker throughput). Wait times therefore include time spent in the backlog.",
+      "submission": {
+        "seconds": 20.902,
+        "jobs_per_second": 95.68,
+        "errors": 0
+      },
+      "results": {
+        "jobs": 2000,
+        "succeeded": 2000,
+        "failed": 0,
+        "attempts": 2120,
+        "retried_jobs": 120,
+        "retry_rate": 0.06,
+        "failure_rate": 0.0,
+        "drain_seconds": 9.486,
+        "completed_per_second": 210.84,
+        "wait_ms": {
+          "p50": 14792.5,
+          "p95": 20751.15,
+          "p99": 21199.0,
+          "max": 21407.0,
+          "mean": 14354.29
+        },
+        "first_attempt_wait_ms": {
+          "p50": 15271.5,
+          "p95": 20773.5,
+          "p99": 21199.09
+        },
+        "execution_ms": {
+          "p50": 45.0,
+          "p95": 65.0,
+          "p99": 81.81,
+          "max": 133.0
+        }
+      },
+      "environment": {
+        "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+        "processor": "x86_64",
+        "logical_cpus": 2,
+        "physical_cpus": 2,
+        "memory_gb": 7.8,
+        "python": "3.13.18",
+        "postgres": "16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+        "redis": "7.0.15",
+        "note": "API, scheduler, workers, PostgreSQL and Redis all ran on this single machine."
+      },
+      "recorded_at": "2027-01-01T18:17:30.171912+00:00"
+    }
+  ]
+}

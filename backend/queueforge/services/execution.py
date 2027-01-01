@@ -11,6 +11,7 @@ import json
 import random
 import traceback as tb
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -56,28 +57,68 @@ class ClaimResult:
     score_hint: tuple[int, datetime] | None = None  # (priority, queued_at) to re-add to Redis
 
 
-async def _claim_locked(
-    session: AsyncSession, job: Job, queue: Queue, worker_id: str, lease_seconds: int
-) -> ClaimResult:
-    if job.state != JobState.QUEUED:
-        return ClaimResult(ClaimStatus.STALE)
-    hint = (job.priority, job.queued_at or job.created_at)
-    if queue.paused:
-        return ClaimResult(ClaimStatus.PAUSED, score_hint=hint)
-    if queue.concurrency_limit is not None:
-        # Serialize claims for this queue so two workers can't both see "one slot left".
-        await session.execute(select(Queue.id).where(Queue.id == queue.id).with_for_update())
-        running = (
-            await session.execute(
-                select(func.count())
-                .select_from(Job)
-                .where(Job.queue_id == queue.id, Job.state == JobState.RUNNING)
-            )
-        ).scalar_one()
-        if running >= queue.concurrency_limit:
-            return ClaimResult(ClaimStatus.AT_CAPACITY, score_hint=hint)
+async def _free_slots(session: AsyncSession, queue: Queue) -> int:
+    """How many more jobs a queue with a concurrency limit may run."""
+    assert queue.concurrency_limit is not None
+    # Serialize claims for this queue so two workers can't both see "one slot left".
+    await session.execute(select(Queue.id).where(Queue.id == queue.id).with_for_update())
+    running = (
+        await session.execute(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.queue_id == queue.id, Job.state == JobState.RUNNING)
+        )
+    ).scalar_one()
+    return max(0, queue.concurrency_limit - running)
 
+
+async def _claim_rows(
+    session: AsyncSession,
+    rows: Sequence[tuple[Job, Queue]],
+    worker_id: str,
+    lease_seconds: int,
+    after: AfterCommit | None,
+) -> dict[uuid.UUID, ClaimResult]:
+    """Claim locked job rows, best priority first, within each queue's concurrency limit."""
+    limited = {
+        queue.id: queue
+        for job, queue in rows
+        if job.state == JobState.QUEUED and not queue.paused and queue.concurrency_limit is not None
+    }
+    # Queue rows are locked in ID order, so two batches can't wait for each other.
+    free = {queue_id: await _free_slots(session, limited[queue_id]) for queue_id in sorted(limited)}
     now = await db_now(session)
+
+    results: dict[uuid.UUID, ClaimResult] = {}
+    for job, queue in sorted(rows, key=lambda r: (-r[0].priority, r[0].queued_at or now)):
+        if job.state != JobState.QUEUED:
+            results[job.id] = ClaimResult(ClaimStatus.STALE)
+            continue
+        hint = (job.priority, job.queued_at or job.created_at)
+        if queue.paused:
+            results[job.id] = ClaimResult(ClaimStatus.PAUSED, score_hint=hint)
+            continue
+        if queue.id in free:
+            if free[queue.id] == 0:
+                results[job.id] = ClaimResult(ClaimStatus.AT_CAPACITY, score_hint=hint)
+                continue
+            free[queue.id] -= 1
+        results[job.id] = ClaimResult(
+            ClaimStatus.CLAIMED, _start_attempt(session, job, queue, worker_id, lease_seconds, now)
+        )
+        if after is not None:
+            after.publish(job, queue.name)
+    return results
+
+
+def _start_attempt(
+    session: AsyncSession,
+    job: Job,
+    queue: Queue,
+    worker_id: str,
+    lease_seconds: int,
+    now: datetime,
+) -> Claim:
     job.attempts += 1
     job.worker_id = worker_id
     job.lease_expires_at = now + timedelta(seconds=lease_seconds)
@@ -104,23 +145,45 @@ async def _claim_locked(
             wait_ms=max(wait_ms, 0) if wait_ms is not None else None,
         )
     )
-    return ClaimResult(
-        ClaimStatus.CLAIMED,
-        Claim(
-            job_id=job.id,
-            project_id=job.project_id,
-            queue_id=job.queue_id,
-            queue_name=queue.name,
-            type=job.type,
-            payload=job.payload,
-            attempt=job.attempts,
-            max_attempts=job.max_attempts,
-            timeout_seconds=job.timeout_seconds,
-            priority=job.priority,
-            queued_at=job.queued_at,
-            started_at=now,
-        ),
+    return Claim(
+        job_id=job.id,
+        project_id=job.project_id,
+        queue_id=job.queue_id,
+        queue_name=queue.name,
+        type=job.type,
+        payload=job.payload,
+        attempt=job.attempts,
+        max_attempts=job.max_attempts,
+        timeout_seconds=job.timeout_seconds,
+        priority=job.priority,
+        queued_at=job.queued_at,
+        started_at=now,
     )
+
+
+async def claim_jobs(
+    db: Database,
+    job_ids: Sequence[uuid.UUID],
+    worker_id: str,
+    lease_seconds: int,
+    after: AfterCommit | None = None,
+) -> dict[uuid.UUID, ClaimResult]:
+    """Claim the given jobs in one transaction. Each job gets its own result."""
+    results = {job_id: ClaimResult(ClaimStatus.STALE) for job_id in job_ids}
+    async with db.transaction() as session:
+        rows = (
+            await session.execute(
+                select(Job, Queue)
+                .join(Queue, Queue.id == Job.queue_id)
+                .where(Job.id.in_(list(results)))
+                .order_by(Job.id)  # the same lock order in every worker
+                .with_for_update(of=Job)
+            )
+        ).all()
+        results |= await _claim_rows(
+            session, [(job, queue) for job, queue in rows], worker_id, lease_seconds, after
+        )
+    return results
 
 
 async def claim_job(
@@ -130,23 +193,8 @@ async def claim_job(
     lease_seconds: int,
     after: AfterCommit | None = None,
 ) -> ClaimResult:
-    """Claim a specific job popped from Redis."""
-    async with db.transaction() as session:
-        row = (
-            await session.execute(
-                select(Job, Queue)
-                .join(Queue, Queue.id == Job.queue_id)
-                .where(Job.id == job_id)
-                .with_for_update(of=Job)
-            )
-        ).one_or_none()
-        if row is None:
-            return ClaimResult(ClaimStatus.STALE)
-        job, queue = row
-        result = await _claim_locked(session, job, queue, worker_id, lease_seconds)
-        if result.status == ClaimStatus.CLAIMED and after is not None:
-            after.publish(job, queue.name)
-    return result
+    """Claim one specific job."""
+    return (await claim_jobs(db, [job_id], worker_id, lease_seconds, after))[job_id]
 
 
 async def claim_next_from_db(
@@ -155,10 +203,11 @@ async def claim_next_from_db(
     worker_id: str,
     lease_seconds: int,
     after: AfterCommit | None = None,
-) -> ClaimResult | None:
-    """Fallback when Redis is unavailable: pick the best runnable job with SKIP LOCKED."""
+    limit: int = 1,
+) -> list[Claim]:
+    """Fallback when Redis is unavailable: pick the best runnable jobs with SKIP LOCKED."""
     if not queue_ids:
-        return None
+        return []
     running = (
         select(func.count())
         .select_from(Job)
@@ -167,7 +216,7 @@ async def claim_next_from_db(
         .scalar_subquery()
     )
     async with db.transaction() as session:
-        row = (
+        rows = (
             await session.execute(
                 select(Job, Queue)
                 .join(Queue, Queue.id == Job.queue_id)
@@ -178,17 +227,14 @@ async def claim_next_from_db(
                     or_(Queue.concurrency_limit.is_(None), running < Queue.concurrency_limit),
                 )
                 .order_by(Job.priority.desc(), Job.queued_at)
-                .limit(1)
+                .limit(limit)
                 .with_for_update(of=Job, skip_locked=True)
             )
-        ).one_or_none()
-        if row is None:
-            return None
-        job, queue = row
-        result = await _claim_locked(session, job, queue, worker_id, lease_seconds)
-        if result.status == ClaimStatus.CLAIMED and after is not None:
-            after.publish(job, queue.name)
-    return result
+        ).all()
+        results = await _claim_rows(
+            session, [(job, queue) for job, queue in rows], worker_id, lease_seconds, after
+        )
+    return [r.claim for r in results.values() if r.claim is not None]
 
 
 @dataclass(frozen=True)

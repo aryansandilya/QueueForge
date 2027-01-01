@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
@@ -13,7 +14,14 @@ from queueforge.dispatch import Dispatcher
 from queueforge.lifecycle import AttemptOutcome
 from queueforge.schemas import ScheduleCreate
 from queueforge.services import maintenance, schedules
-from queueforge.services.execution import ClaimStatus, Outcome, claim_job, complete_job
+from queueforge.services.execution import (
+    ClaimStatus,
+    Outcome,
+    claim_job,
+    claim_jobs,
+    claim_next_from_db,
+    complete_job,
+)
 from tests.conftest import wait_for
 from tests.helpers import ACTOR, fetch, make_project, running_worker, scalar, submit
 
@@ -181,3 +189,84 @@ async def test_parallel_schedulers_materialize_one_job_per_occurrence(
     assert await scalar(db, "SELECT count(*) FROM jobs WHERE schedule_id = :i", i=created.id) == 1
     next_run = await scalar(db, "SELECT next_run_at FROM schedules WHERE id = :i", i=created.id)
     assert next_run > datetime.now(UTC)
+
+
+async def test_overlapping_batches_claim_each_job_once(
+    settings: Settings, db: Database, dispatcher: Dispatcher
+) -> None:
+    project = await make_project(db)
+    ids = [await submit(db, dispatcher, settings, project) for _ in range(12)]
+    # Different orders would deadlock if claims locked rows in the order they were given.
+    batches = [ids, ids[::-1], ids[3:] + ids[:3], ids[6:]]
+    results = await asyncio.gather(
+        *[claim_jobs(db, batch, f"w{i}", 30) for i, batch in enumerate(batches)]
+    )
+    claimed = [r.claim.job_id for batch in results for r in batch.values() if r.claim]
+    assert sorted(claimed) == sorted(ids)
+    assert await scalar(db, "SELECT count(*) FROM job_attempts") == 12
+
+
+async def test_batch_reports_each_job_separately(
+    settings: Settings, db: Database, dispatcher: Dispatcher
+) -> None:
+    project = await make_project(db)
+    low, high, taken = [
+        await submit(db, dispatcher, settings, project, priority=p) for p in (1, 9, 5)
+    ]
+    await claim_job(db, taken, "other", 30)
+    async with db.transaction() as session:
+        await session.execute(text("UPDATE queues SET concurrency_limit = 2"))
+
+    unknown = uuid.uuid4()
+    results = await claim_jobs(db, [low, high, taken, unknown], "w", 30)
+    # One of the two slots is in use, so only the higher-priority job fits.
+    assert {job: r.status for job, r in results.items()} == {
+        high: ClaimStatus.CLAIMED,
+        low: ClaimStatus.AT_CAPACITY,
+        taken: ClaimStatus.STALE,
+        unknown: ClaimStatus.STALE,
+    }
+    assert await scalar(db, "SELECT state FROM jobs WHERE id = :i", i=low) == "queued"
+
+
+async def test_parallel_batches_never_exceed_a_queue_limit(
+    settings: Settings, db: Database, dispatcher: Dispatcher
+) -> None:
+    project = await make_project(db)
+    ids = [await submit(db, dispatcher, settings, project) for _ in range(16)]
+    async with db.transaction() as session:
+        await session.execute(text("UPDATE queues SET concurrency_limit = 5"))
+    await asyncio.gather(*[claim_jobs(db, ids[i::4], f"w{i}", 30) for i in range(4)])
+    assert await scalar(db, "SELECT count(*) FROM jobs WHERE state = 'running'") == 5
+
+
+async def test_fallback_batch_respects_limit_and_priority(
+    settings: Settings, db: Database, dispatcher: Dispatcher
+) -> None:
+    project = await make_project(db)
+    ids = [await submit(db, dispatcher, settings, project, priority=p) for p in (1, 9, 5, 7)]
+    queue_id = await scalar(db, "SELECT queue_id FROM jobs WHERE id = :i", i=ids[0])
+    async with db.transaction() as session:
+        await session.execute(text("UPDATE queues SET concurrency_limit = 3"))
+    first = await claim_next_from_db(db, [queue_id], "w", 30, limit=2)
+    assert [c.priority for c in first] == [9, 7]
+    second = await claim_next_from_db(db, [queue_id], "w", 30, limit=10)
+    assert [c.priority for c in second] == [5]
+
+
+async def test_worker_claims_only_what_it_can_start(
+    settings: Settings, db: Database, dispatcher: Dispatcher
+) -> None:
+    project = await make_project(db)
+    for _ in range(10):
+        await submit(db, dispatcher, settings, project, payload={"work_ms": 1500})
+    queue_id = await scalar(db, "SELECT queue_id FROM jobs LIMIT 1")
+    async with running_worker(settings, db, dispatcher, concurrency=3) as worker:
+        await wait_for(lambda: _running_count_is(db, 3))
+        assert len(worker.running) == 3
+        # The rest stay in Redis, where another worker can take them.
+        assert await dispatcher.redis.zcard(f"qf:q:{queue_id}") == 7
+
+
+async def _running_count_is(db: Database, count: int) -> bool:
+    return await scalar(db, "SELECT count(*) FROM jobs WHERE state = 'running'") == count

@@ -68,8 +68,11 @@ leave it through an explicit manual retry, which grants a fresh attempt budget.
    the job is still accepted; the reconciler pushes it later.
 2. **Pop.** A worker's dispatcher `BZPOPMIN`s across the queue keys it serves
    (shuffled each time for fairness). The score encodes priority, then FIFO.
-3. **Claim.** The worker opens a PostgreSQL transaction, locks the job row, and
-   only proceeds if the job is still `queued`, its queue is not paused, and the
+   It then takes more IDs from the same queue without waiting, up to its free
+   slots, so it never holds jobs that another worker could start now.
+3. **Claim.** The worker opens one PostgreSQL transaction for the batch and locks
+   the job rows in ID order, so overlapping batches cannot deadlock. Each job
+   only proceeds if it is still `queued`, its queue is not paused, and the
    queue's concurrency limit (locked queue row + count of running jobs) allows
    it. The claim increments `attempts`, sets `worker_id` and
    `lease_expires_at`, and inserts an attempt row. A popped ID whose job is no

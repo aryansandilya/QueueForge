@@ -77,8 +77,8 @@ class Dispatcher:
 
     async def pop(
         self, queue_ids: Sequence[uuid.UUID | str], timeout: int = 1
-    ) -> tuple[str, str] | None:
-        """Blocking pop across queues. Returns (queue_id, job_id) or None on timeout."""
+    ) -> tuple[str, str, float] | None:
+        """Blocking pop across queues. Returns (queue_id, job_id, score) or None on timeout."""
         if not queue_ids:
             return None
         keys = [queue_key(q) for q in queue_ids]
@@ -88,8 +88,18 @@ class Dispatcher:
             raise DispatchUnavailable(str(exc)) from exc
         if item is None:
             return None
-        key, member, _score = item
-        return str(key).removeprefix(QUEUE_KEY_PREFIX), str(member)
+        key, member, score = item
+        return str(key).removeprefix(QUEUE_KEY_PREFIX), str(member), float(score)
+
+    async def pop_ready(self, queue_id: uuid.UUID | str, count: int) -> list[tuple[str, float]]:
+        """Pop up to `count` more (job_id, score) pairs from one queue without waiting."""
+        if count < 1:
+            return []
+        try:
+            items: list[Any] = await self.redis.zpopmin(queue_key(queue_id), count)
+        except (RedisError, OSError) as exc:
+            raise DispatchUnavailable(str(exc)) from exc
+        return [(str(member), float(score)) for member, score in items]
 
     async def requeue(self, queue_id: uuid.UUID | str, job_id: str, score: float) -> None:
         try:

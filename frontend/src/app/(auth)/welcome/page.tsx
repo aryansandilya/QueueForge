@@ -8,7 +8,7 @@ import { StateBadge } from "@/components/ui";
 import type { InstanceInfo, JobType, Me } from "@/lib/api";
 import { formatNumber, formatSeconds } from "@/lib/format";
 
-const REPO = "https://github.com/aryan45sandilya/QueueForge";
+const REPO = "https://github.com/aryansandilya/QueueForge";
 
 // A static, labelled illustration of one job's life. Not live data.
 const TRACE: { at: string; state: string; note: string }[] = [

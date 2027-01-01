@@ -51,6 +51,7 @@ class Settings(BaseSettings):
 
     # Worker
     worker_concurrency: int = Field(default=8, ge=1, le=256)
+    worker_claim_batch: int = Field(default=16, ge=1, le=256)  # jobs claimed per transaction
     worker_queues: Annotated[list[str], NoDecode] = []  # empty = every queue of every project
     lease_seconds: int = Field(default=30, ge=2)
     heartbeat_seconds: float = Field(default=10.0, gt=0)

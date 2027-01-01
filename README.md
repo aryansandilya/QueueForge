@@ -6,7 +6,7 @@
 
 Submit work over a REST API, let workers run it, and watch every attempt, retry and failure in a live dashboard.
 
-[![CI](https://github.com/aryan45sandilya/QueueForge/actions/workflows/ci.yml/badge.svg)](https://github.com/aryan45sandilya/QueueForge/actions/workflows/ci.yml)
+[![CI](https://github.com/aryansandilya/QueueForge/actions/workflows/ci.yml/badge.svg)](https://github.com/aryansandilya/QueueForge/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12+-3776ab?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-000000?logo=nextdotjs&logoColor=white)
@@ -49,10 +49,10 @@ Only what has actually been run is marked done.
 
 | Item | Status | Evidence |
 |---|---|---|
-| Backend: API, workers, scheduler | ✅ Verified | 168 backend tests pass locally and in CI |
+| Backend: API, workers, scheduler | ✅ Verified | 173 backend tests pass locally and in CI |
 | Dashboard | ✅ Verified | 27 frontend tests, lint, typecheck and production build in CI; screenshots in this README are from a local run |
 | Docker Compose stack | ✅ Verified | CI builds the images, starts the stack and checks `/readyz` and sign-in |
-| Benchmarks | ✅ Recorded | One run on a laptop ([results](#benchmarks)); not a production measurement |
+| Benchmarks | ✅ Recorded | Two runs on one VM ([results](#benchmarks)); not a production measurement |
 | Email delivery over SMTP | ⚠️ Partly | Verification and reset emails are checked through an in-memory outbox; the SMTP sending code has not been run against a real mail server |
 | Deployed public demo | ❌ None yet | Runs locally only. See [Deploying](#deploying) |
 
@@ -172,7 +172,7 @@ queueforge worker --concurrency 8 --queues default,emails
 ```
 
 - `--concurrency` is the number of jobs one process runs at once; `--queues` limits it to some queues (all queues by default).
-- A worker takes the next job ID from Redis, then **claims** it in PostgreSQL with a compare-and-set on `state = 'queued'`. Stale or duplicate IDs in Redis are simply skipped, so a job never runs twice at the same time.
+- A worker takes job IDs from Redis, one for each free slot, then **claims** them in one PostgreSQL transaction with a compare-and-set on `state = 'queued'`. Stale or duplicate IDs in Redis are simply skipped, so a job never runs twice at the same time.
 - A claimed job gets a **30 s lease**, renewed every 10 s. The final result is only written if the worker still holds the lease for that attempt.
 - Per-queue concurrency limits apply across all workers. Queues can be paused.
 - On `SIGTERM` a worker stops claiming, waits `QF_SHUTDOWN_GRACE_SECONDS`, then returns unfinished jobs to the queue without using up an attempt.
@@ -233,7 +233,7 @@ cd frontend && npm test && npm run lint && npm run typecheck
 
 Backend tests run against a real PostgreSQL and Redis. Set `QF_TEST_DATABASE_URL` and `QF_TEST_REDIS_URL` (the defaults match CI), and note that the test database is wiped. Besides the usual API, auth and validation cases they cover:
 
-- 20 workers racing to claim one job, and 3 workers × 60 jobs each running exactly once
+- 20 workers racing to claim one job, overlapping batches in different orders, and 3 workers × 60 jobs each running exactly once
 - a real worker process killed mid-job and its job recovered
 - a worker that lost its lease being unable to overwrite the newer attempt
 - 25 concurrent submissions with the same idempotency key
@@ -245,9 +245,9 @@ Backend tests run against a real PostgreSQL and Redis. Set `QF_TEST_DATABASE_URL
 
 | Suite | Result | Where |
 |---|---|---|
-| Backend (pytest) | ✅ 168 passed in 3 min 41 s | Local run, 8 Nov 2026: Windows 11 laptop, Python 3.13, PostgreSQL 16.8, Redis 5.0.14 |
+| Backend (pytest) | ✅ 173 passed in 1 min 27 s | Local run, 1 Jan 2027: Linux VM, Python 3.13, PostgreSQL 16.16, Redis 7.0.15 |
 | Frontend (Vitest) | ✅ 27 passed (9 files) in 66 s | Local run, 8 Nov 2026: Node 24 |
-| CI (lint, types, migrations, OpenAPI drift, tests, Docker build and smoke test) | ✅ Passed | [GitHub Actions run for `d312344`](https://github.com/aryan45sandilya/QueueForge/actions/runs/42411571369) (Ubuntu, PostgreSQL 16, Redis 7) |
+| CI (lint, types, migrations, OpenAPI drift, tests, Docker build and smoke test) | ✅ Passed | [GitHub Actions run for `d312344`](https://github.com/aryansandilya/QueueForge/actions/runs/42411571369) (Ubuntu, PostgreSQL 16, Redis 7) |
 
 ## Benchmarks
 
@@ -257,17 +257,21 @@ python bench/run_benchmark.py --jobs 2000 --work-ms 20 --configs 1x4,1x16,2x16
 
 **Method.** For each configuration (`WORKERS x CONCURRENCY`) the script creates a fresh project and starts its own API, scheduler and worker processes. Phase 1 submits every job over HTTP into a paused queue, which measures API submission speed. Phase 2 unpauses the queue and measures how fast the workers empty it. All numbers come from the stored job records.
 
-**Recorded run** (25 Oct 2026): 2,000 `bench.synthetic` jobs of 20 ms each, 5% failing once and retried after 1 s, 16 concurrent submitters. Everything ran on one Windows 11 laptop (2 cores / 4 threads, 7.7 GB RAM) with Python 3.13, PostgreSQL 16.8 and Redis 5.0.14. Raw data: [bench/results/20261025T224436Z.json](bench/results/20261025T224436Z.json).
+**Recorded runs** (1 Jan 2027): 2,000 `bench.synthetic` jobs of 20 ms each, 5% failing once and retried after 1 s, 16 concurrent submitters. Everything ran on one Linux VM (2 CPUs, 7.8 GB RAM) with Python 3.13, PostgreSQL 16.16 and Redis 7.0.15. The versions before and after batch claiming ran in turn, twice each.
 
-| Config | Submit (jobs/s) | Drain (jobs/s) | Run time p50 / p95 | Retried | Failed |
-|---|---|---|---|---|---|
-| 1 worker × 4 | 50.4 | 58.2 | 32 / 53 ms | 6.0% | 0% |
-| 1 worker × 16 | 43.2 | 59.9 | 33 / 49 ms | 6.0% | 0% |
-| 2 workers × 16 | 42.7 | 70.9 | 41 / 85 ms | 6.0% | 0% |
+Drain throughput in jobs per second (run 1 / run 2):
 
-- **More slots in one process didn't help.** Each worker process claims one job at a time, and each claim is a PostgreSQL transaction, which caps one process at about 60 short jobs per second here. A second process added about 18%. Claiming several jobs per transaction is the obvious next improvement.
+| Config | One job per claim | Batch claiming | Change in the mean |
+|---|---|---|---|
+| 1 worker × 4 | 95.1 / 96.0 | 92.8 / 92.3 | −3% |
+| 1 worker × 16 | 107.7 / 110.7 | 160.7 / 148.0 | +41% |
+| 2 workers × 16 | 172.8 / 169.5 | 210.8 / 202.5 | +21% |
+
+- **Batch claiming helps when a worker has many slots.** A worker used to claim one job per transaction, so extra slots in one process hardly helped. It now claims as many jobs as it has free slots, up to `QF_WORKER_CLAIM_BATCH` (default 16), in one transaction.
+- **It does not help with few slots.** At 4 slots, usually only one or two are free at a time, so batches stay small.
+- Median run time rose from 27 to 37 ms at 1 × 16, because more jobs share the same two CPUs.
 - All 2,000 jobs succeeded in every run, and exactly the 120 jobs chosen to fail once were retried.
-- This is a single laptop with sleep-based jobs, not a production measurement. Re-run it on your own hardware.
+- These are sleep-based jobs on one machine, not a production measurement. Raw data is in [bench/results](bench/results), including the 25 October 2026 laptop run.
 
 ## Deploying
 
@@ -279,7 +283,7 @@ Run one backend image in three roles (`queueforge api`, `queueforge worker`, `qu
 
 - **Timeouts are cooperative.** A handler that blocks the event loop can't be interrupted; its lease expires and the job runs again elsewhere.
 - **Handlers are compiled in.** On a shared instance, users run their own logic through `http.request`.
-- **Throughput is bounded by PostgreSQL** and by one-at-a-time claiming per worker process.
+- **Throughput is bounded by PostgreSQL.** Claims are batched, but each job still completes in its own transaction.
 - **Schedules are UTC only.**
 - **Not built yet:** team invites, a CAPTCHA on sign-up, an admin UI, and a Prometheus exporter.
 

@@ -17,7 +17,6 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
 import psutil
@@ -37,11 +36,10 @@ from queueforge.models import Queue, Worker
 from queueforge.services.common import AfterCommit
 from queueforge.services.execution import (
     Claim,
-    ClaimResult,
     ClaimStatus,
     Outcome,
     build_error,
-    claim_job,
+    claim_jobs,
     claim_next_from_db,
     complete_job,
     release_job,
@@ -258,61 +256,77 @@ class WorkerProcess:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
 
+    def _batch_size(self) -> int:
+        """Claim only what can start now, so a busy worker never holds jobs others could run."""
+        return min(self.settings.worker_claim_batch, self.concurrency - len(self.running))
+
     async def _dispatch_redis(self, queues: list[uuid.UUID]) -> bool:
         try:
-            popped = await self.dispatcher.pop(queues, timeout=1)
+            first = await self.dispatcher.pop(queues, timeout=1)
         except DispatchUnavailable:
             self._set_mode("postgres")
             return False
-        if popped is None:
+        if first is None:
             return False
-        queue_raw, job_raw = popped
-        try:
-            job_id = uuid.UUID(job_raw)
-        except ValueError:
+        queue_raw, job_raw, score = first
+        popped = {job_raw: score}
+        # If Redis fails here, the next pop switches to PostgreSQL. Keep the job we already have.
+        with contextlib.suppress(DispatchUnavailable):
+            popped.update(await self.dispatcher.pop_ready(queue_raw, self._batch_size() - 1))
+
+        job_ids: dict[uuid.UUID, str] = {}
+        for raw in popped:
+            with contextlib.suppress(ValueError):
+                job_ids[uuid.UUID(raw)] = raw
+        if not job_ids:
             return False
         after = AfterCommit()
         try:
-            result = await claim_job(self.db, job_id, self.id, self.settings.lease_seconds, after)
+            results = await claim_jobs(
+                self.db, list(job_ids), self.id, self.settings.lease_seconds, after
+            )
         except DB_ERRORS:
-            # Put it back; if that fails too, the reconciler restores it from PostgreSQL.
-            await self._requeue(queue_raw, job_raw, None)
+            # Put them back; if that fails too, the reconciler restores them from PostgreSQL.
+            for raw in job_ids.values():
+                await self._requeue(queue_raw, raw, popped[raw])
             raise
-        return await self._handle_claim(result, queue_raw, job_raw, after)
+
+        claims: list[Claim] = []
+        for job_id, result in results.items():
+            if result.claim is not None:
+                claims.append(result.claim)
+            elif result.status == ClaimStatus.STALE:
+                self.stats.stale_pops += 1
+            else:
+                # Paused or at its concurrency limit: give the ID back and stop popping this
+                # queue briefly.
+                assert result.score_hint is not None
+                await self._requeue(queue_raw, job_ids[job_id], dispatch_score(*result.score_hint))
+                delay = 2.0 if result.status == ClaimStatus.PAUSED else 0.25
+                self.queue_backoff[uuid.UUID(queue_raw)] = time.monotonic() + delay
+        return await self._start_claims(claims, after)
 
     async def _dispatch_postgres(self, queues: list[uuid.UUID]) -> bool:
         after = AfterCommit()
-        result = await claim_next_from_db(
-            self.db, queues, self.id, self.settings.lease_seconds, after
+        claims = await claim_next_from_db(
+            self.db, queues, self.id, self.settings.lease_seconds, after, limit=self._batch_size()
         )
-        if result is None:
+        if not claims:
             await self._sleep(0.5)
             return False
-        return await self._handle_claim(result, None, None, after)
+        return await self._start_claims(claims, after)
 
-    async def _handle_claim(
-        self, result: ClaimResult, queue_raw: str | None, job_raw: str | None, after: AfterCommit
-    ) -> bool:
-        if result.status == ClaimStatus.CLAIMED:
-            assert result.claim is not None
-            await after.apply(self.dispatcher if self.mode == "redis" else None)
-            self._start(result.claim)
-            return True
-        if result.status == ClaimStatus.STALE:
-            self.stats.stale_pops += 1
-            return False
-        # Paused or at its concurrency limit: give the ID back and stop popping this queue briefly.
-        if queue_raw and job_raw:
-            await self._requeue(queue_raw, job_raw, result.score_hint)
-            delay = 2.0 if result.status == ClaimStatus.PAUSED else 0.25
-            self.queue_backoff[uuid.UUID(queue_raw)] = time.monotonic() + delay
-        return False
+    async def _start_claims(self, claims: list[Claim], after: AfterCommit) -> bool:
+        """Start claimed jobs. The caller already holds the slot for the first one."""
+        # Publish "running" first, so it can't arrive after a fast job's final event.
+        await after.apply(self.dispatcher if self.mode == "redis" else None)
+        for index, claim in enumerate(claims):
+            if index > 0:
+                await self.slots.acquire()  # free, because _batch_size() counted it
+            self._start(claim)
+        return bool(claims)
 
-    async def _requeue(
-        self, queue_raw: str, job_raw: str, hint: tuple[int, datetime] | None
-    ) -> None:
-        priority, queued_at = hint if hint else (5, datetime.now(UTC))
-        score = dispatch_score(priority, queued_at)
+    async def _requeue(self, queue_raw: str, job_raw: str, score: float) -> None:
         try:
             await self.dispatcher.requeue(queue_raw, job_raw, score)
             self.stats.requeued += 1
